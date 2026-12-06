@@ -16,7 +16,7 @@ public class DockerProxyConfigProviderTests {
 
     await provider.InitialLoadTask.WaitAsync(TimeSpan.FromSeconds(2));
 
-    provider.Notifier.ResetCount().Should().Be(1);
+    (await provider.Notifier.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2))).Should().BeTrue();
     dockerClient.ListContainersCallCount.Should().Be(1);
 
     var calls = dockerClient.ListContainersCallCount;
@@ -43,9 +43,9 @@ public class DockerProxyConfigProviderTests {
 
     dockerClient.ListContainersCallCount.Should().Be(1);
 
-    provider.Notifier.ResetCount();
+    provider.Notifier.Reader.TryRead(out _).Should().BeFalse();
     _ = provider.GetConfig();
-    provider.Notifier.ResetCount().Should().Be(0);
+    provider.Notifier.Reader.TryRead(out _).Should().BeFalse();
     dockerClient.ListContainersCallCount.Should().Be(1);
   }
 
@@ -61,7 +61,7 @@ public class DockerProxyConfigProviderTests {
 
     provider.InitialLoadTask.IsCompletedSuccessfully.Should().BeTrue();
     dockerClient.ListContainersCallCount.Should().Be(1);
-    provider.Notifier.ResetCount().Should().Be(0);
+    provider.Notifier.Reader.TryRead(out _).Should().BeFalse();
 
     _ = provider.GetConfig();
     await Task.Delay(50);

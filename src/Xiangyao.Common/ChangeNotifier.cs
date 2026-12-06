@@ -1,42 +1,43 @@
 namespace Xiangyao;
 
-using System.Threading;
+using System.Threading.Channels;
 
 public interface IChangeNotifier {
-  public CancellationTokenSource Source { get; }
+  public ChannelReader<bool> Reader { get; }
   public void Notify();
-  public int ResetCount();
   public ValueTask HandleAsync();
 }
 
 public class NoopChangeNotifier : IChangeNotifier {
-  public CancellationTokenSource Source { get; } = new();
+  private readonly Channel<bool> channel = ChangeNotifier.CreateChannel();
+
+  public ChannelReader<bool> Reader => this.channel.Reader;
+
   public ValueTask HandleAsync() {
     return ValueTask.CompletedTask;
   }
 
   public void Notify() { }
-
-  public int ResetCount() => 0;
 }
 
 public class ChangeNotifier(Func<ValueTask> action) : IChangeNotifier {
-  private CancellationTokenSource source = new();
-  private int count = 0;
+  private readonly Channel<bool> channel = CreateChannel();
 
-  public CancellationTokenSource Source => this.source;
-
-  public CancellationTokenSource ResetCancellationTokenSource() => Interlocked.Exchange(ref this.source, new CancellationTokenSource());
+  public ChannelReader<bool> Reader => this.channel.Reader;
 
   public void Notify() {
-    var source = Interlocked.Exchange(ref this.source, new CancellationTokenSource());
-    Interlocked.Increment(ref this.count);
-    source.Cancel();
+    _ = this.channel.Writer.TryWrite(true);
   }
-
-  public int ResetCount() => Interlocked.Exchange(ref this.count, 0);
 
   public ValueTask HandleAsync() {
     return action();
+  }
+
+  internal static Channel<bool> CreateChannel() {
+    return Channel.CreateBounded<bool>(new BoundedChannelOptions(1) {
+      FullMode = BoundedChannelFullMode.DropWrite,
+      SingleReader = true,
+      SingleWriter = false,
+    });
   }
 }
