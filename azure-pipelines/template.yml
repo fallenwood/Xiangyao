@@ -42,6 +42,7 @@ jobs:
         displayName: 'Docker Build'
         command: 'build'
       Dockerfile: '**/Dockerfile.arm64'
+      arguments: '--platform linux/arm64'
       tags: |
         $(tagArm)
 
@@ -70,5 +71,6 @@ jobs:
   #       displayName: 'Docker Build'
   #       command: 'build'
   #     Dockerfile: '**/Dockerfile.arm64-nativeaot'
+  #     arguments: '--platform linux/arm64'
   #     tags: |
   #       $(tagArm)-aot
