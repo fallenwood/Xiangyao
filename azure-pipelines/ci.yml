@@ -3,6 +3,8 @@ trigger:
     include:
     - master
 
+pr: none
+
 extends:
   template: template.yml
   parameters:

@@ -1,6 +1,7 @@
 using Xiangyao;
 
 using Yarp.ReverseProxy.Configuration;
+using Microsoft.AspNetCore.HttpOverrides;
 using Xiangyao.Acme;
 using ConsoleAppFramework;
 using OpenTelemetry.Exporter;
@@ -232,6 +233,11 @@ public static partial class Program {
 
     var app = builder.Build();
 
+    // Xiangyao listens on the public 80/443 ports, while Cloudflare terminates
+    // client TLS and connects to the HTTP origin. Apply Cloudflare's original
+    // scheme before HTTPS redirection and before YARP builds outbound headers.
+    app.UseForwardedHeaders(CreateForwardedHeadersOptions());
+
     if (options.UseAcmeCertificates) {
       app.UseAcmeHttp01Challenge();
     }
@@ -254,6 +260,21 @@ public static partial class Program {
     } else {
       await app.RunAsync();
     }
+  }
+
+  internal static ForwardedHeadersOptions CreateForwardedHeadersOptions() {
+    var options = new ForwardedHeadersOptions {
+      ForwardedHeaders = ForwardedHeaders.XForwardedProto,
+      ForwardLimit = 1,
+    };
+
+    // Cloudflare's origin connection addresses can vary. Only X-Forwarded-Proto
+    // is trusted, and the origin firewall must still allow port 80/443 only from
+    // Cloudflare; otherwise a client can spoof this header and bypass redirection.
+    options.KnownProxies.Clear();
+    options.KnownIPNetworks.Clear();
+
+    return options;
   }
 
   static void ConfigureOtlpGrpcExporter(OtlpExporterOptions exporter, string endpoint) {
