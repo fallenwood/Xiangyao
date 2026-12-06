@@ -1,8 +1,10 @@
-FROM mcr.microsoft.com/azurelinux/core:4-2026111302-distroless-arm64 AS base
+# syntax=docker/dockerfile:1
+
+FROM --platform=$TARGETPLATFORM mcr.microsoft.com/azurelinux/core:4-2026111302-distroless-arm64 AS base
 WORKDIR /app
 EXPOSE 80
 
-FROM mcr.microsoft.com/dotnet/sdk:11.0-azurelinux4.0 AS prepare
+FROM --platform=$BUILDPLATFORM mcr.microsoft.com/dotnet/sdk:11.0-azurelinux4.0 AS prepare
 WORKDIR "/src"
 RUN dnf install -y xz llvm && dnf clean all
 
