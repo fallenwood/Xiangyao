@@ -225,7 +225,11 @@ public static partial class Program {
 
     builder.Services.AddResponseCompression(options => {
       options.EnableForHttps = true;
+#if NET11_0_OR_GREATER
+      options.Providers.Add<ZstandardCompressionProvider>();
+#else
       options.Providers.Add<ZstdCompressionProvider>();
+#endif
       options.Providers.Add<BrotliCompressionProvider>();
       options.Providers.Add<DeflateCompressionProvider>();
       options.Providers.Add<GzipCompressionProvider>();

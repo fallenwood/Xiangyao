@@ -19,7 +19,13 @@
     <PackageReference Include="OpenTelemetry.Instrumentation.Http" />
     <PackageReference Include="BouncyCastle.Cryptography" />
     <PackageReference Include="ZLinq" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(TargetFramework)' == 'net10.0'">
     <PackageReference Include="ZstdSharp.Port" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(TargetFramework)' != 'net10.0'">
+    <Compile Remove="Utils/ZstdCompressionProvider.cs" />
   </ItemGroup>
 
   <ItemGroup>

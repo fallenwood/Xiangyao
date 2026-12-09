@@ -4,7 +4,11 @@ using BenchmarkDotNet.Running;
 
 public static class Program {
   public static void Main(string[] args) {
-    var summary = BenchmarkRunner.Run(typeof(Program).Assembly);
+    if (args.Length == 0) {
+      BenchmarkRunner.Run(typeof(Program).Assembly);
+    } else {
+      BenchmarkSwitcher.FromAssembly(typeof(Program).Assembly).Run(args);
+    }
   }
 }
 
