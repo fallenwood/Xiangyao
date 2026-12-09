@@ -5,7 +5,7 @@ using System.Threading.Channels;
 public interface IChangeNotifier {
   public ChannelReader<bool> Reader { get; }
   public void Notify();
-  public ValueTask HandleAsync();
+  public ValueTask HandleAsync(CancellationToken cancellationToken = default);
 }
 
 public class NoopChangeNotifier : IChangeNotifier {
@@ -13,15 +13,17 @@ public class NoopChangeNotifier : IChangeNotifier {
 
   public ChannelReader<bool> Reader => this.channel.Reader;
 
-  public ValueTask HandleAsync() {
+  public ValueTask HandleAsync(CancellationToken cancellationToken = default) {
     return ValueTask.CompletedTask;
   }
 
   public void Notify() { }
 }
 
-public class ChangeNotifier(Func<ValueTask> action) : IChangeNotifier {
+public class ChangeNotifier(Func<CancellationToken, ValueTask> action) : IChangeNotifier {
   private readonly Channel<bool> channel = CreateChannel();
+
+  public ChangeNotifier(Func<ValueTask> action) : this(_ => action()) { }
 
   public ChannelReader<bool> Reader => this.channel.Reader;
 
@@ -29,8 +31,8 @@ public class ChangeNotifier(Func<ValueTask> action) : IChangeNotifier {
     _ = this.channel.Writer.TryWrite(true);
   }
 
-  public ValueTask HandleAsync() {
-    return action();
+  public ValueTask HandleAsync(CancellationToken cancellationToken = default) {
+    return action(cancellationToken);
   }
 
   internal static Channel<bool> CreateChannel() {

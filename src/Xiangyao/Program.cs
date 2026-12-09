@@ -1,3 +1,4 @@
+using System.Net;
 using Xiangyao;
 
 using Yarp.ReverseProxy.Configuration;
@@ -14,6 +15,7 @@ using Options = Xiangyao.Options;
 using Xiangyao.Certificate;
 using Xiangyao.Telemetry;
 using Microsoft.AspNetCore.ResponseCompression;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Xiangyao.Utils;
 
 public static partial class Program {
@@ -95,11 +97,25 @@ public static partial class Program {
     await MainAsync(options);
   }
 
-  /// <param
   static async Task MainAsync(Options options) {
-    var domainProvider = new AcmeDomainProvider();
+    var app = BuildProxyApp(options, WebApplication.CreateSlimBuilder([]));
+    if (options.UsePortal) {
+      var portal = BuildPortal(app.Services, options.PortalPort);
+      await Task.WhenAll(app.RunAsync(), portal.RunAsync());
+    } else {
+      await app.RunAsync();
+    }
+  }
 
-    var builder = WebApplication.CreateSlimBuilder([]);
+  internal static Portal BuildPortal(IServiceProvider services, int port) {
+    var portal = new Portal(port);
+    portal.ConfigureServices(services);
+    portal.Configure();
+    return portal;
+  }
+
+  internal static WebApplication BuildProxyApp(Options options, WebApplicationBuilder builder) {
+    var domainProvider = new AcmeDomainProvider(options.AcmeDomainNames);
 
     builder.Services.AddSingleton<IAcmeDomainProvider>(domainProvider);
 
@@ -115,42 +131,40 @@ public static partial class Program {
         break;
     }
 
+    var useAcme = options.UseHttps && options.UseAcmeCertificates;
     if (options.UseHttps) {
-      if (options.UseAcmeCertificates) {
+      if (useAcme) {
         var authorityName = GetAcmeAuthorityDisplayName(options.CertificateAuthority);
         Console.WriteLine($"Use {authorityName} with {options.AcmeEmailAddress} for {string.Join(",", options.AcmeDomainNames)}");
 
-        domainProvider.SetDomainNames(options.AcmeDomainNames);
-
-        var certificateDirectory = Path.Join(Directory.GetCurrentDirectory(), GetAcmeCertificateDirectoryName(options.CertificateAuthority));
+        var certificateDirectory = Path.Join(builder.Environment.ContentRootPath, GetAcmeCertificateDirectoryName(options.CertificateAuthority));
         var acmeDirectoryUrl = AcmeDirectoryUrls.GetDirectoryUrl(options.CertificateAuthority);
 
         builder.Services.AddHttpClient();
         builder.Services.AddAcmeHttp01Challenge();
 
-        builder.Services.AddSingleton<AcmeCertificateHostedService>(sp =>
-          new AcmeCertificateHostedService(
-            sp.GetRequiredService<IAcmeDomainProvider>(),
+        builder.Services.AddSingleton(sp => {
+          var logger = sp.GetRequiredService<ILogger<AcmeCertificateHostedService>>();
+          var issuer = new AcmeCertificateIssuer(
             sp.GetRequiredService<IHttp01ChallengeStore>(),
             sp.GetRequiredService<IHttpClientFactory>(),
             options.AcmeEmailAddress,
             certificateDirectory,
             acmeDirectoryUrl,
             options.ExternalAccountBinding,
-            sp.GetRequiredService<ILogger<AcmeCertificateHostedService>>()));
+            logger);
+          return new AcmeCertificateHostedService(domainProvider, certificateDirectory, issuer.IssueAsync, TimeProvider.System, logger);
+        });
 
         builder.Services.AddHostedService(sp => sp.GetRequiredService<AcmeCertificateHostedService>());
 
         builder.WebHost.UseKestrel(kestrel => {
-          AcmeCertificateHostedService? certificateService = null;
+          kestrel.ConfigureHttpsDefaults(h =>
+            kestrel.ApplicationServices.GetRequiredService<AcmeCertificateHostedService>().ConfigureHttps(h));
 
-          kestrel.ConfigureHttpsDefaults(h => {
-            certificateService ??= kestrel.ApplicationServices.GetRequiredService<AcmeCertificateHostedService>();
-            h.ServerCertificateSelector = (_, _) => certificateService!.Certificate;
-          });
-
+          // Kestrel's HTTP/3 implementation does not support the per-handshake chain callback.
           kestrel.ConfigureEndpointDefaults(e => {
-            e.Protocols = Microsoft.AspNetCore.Server.Kestrel.Core.HttpProtocols.Http1AndHttp2AndHttp3;
+            e.Protocols = Microsoft.AspNetCore.Server.Kestrel.Core.HttpProtocols.Http1AndHttp2;
           });
         });
       } else {
@@ -237,12 +251,12 @@ public static partial class Program {
 
     var app = builder.Build();
 
-    // Xiangyao listens on the public 80/443 ports, while Cloudflare terminates
-    // client TLS and connects to the HTTP origin. Apply Cloudflare's original
-    // scheme before HTTPS redirection and before YARP builds outbound headers.
-    app.UseForwardedHeaders(CreateForwardedHeadersOptions());
+    var forwarding = CreateForwardedHeadersOptions(builder.Configuration);
+    if (forwarding.ForwardedHeaders != ForwardedHeaders.None) {
+      app.UseForwardedHeaders(forwarding);
+    }
 
-    if (options.UseAcmeCertificates) {
+    if (useAcme) {
       app.UseAcmeHttp01Challenge();
     }
 
@@ -254,30 +268,32 @@ public static partial class Program {
 
     app.UseResponseCompression();
 
-    if (options.UsePortal) {
-      var portal = new Portal(options.PortalPort);
-
-      portal.ConfigureServices(app.Services);
-      portal.Configure();
-
-      await Task.WhenAll(app.RunAsync(), portal.RunAsync());
-    } else {
-      await app.RunAsync();
-    }
+    return app;
   }
 
-  internal static ForwardedHeadersOptions CreateForwardedHeadersOptions() {
-    var options = new ForwardedHeadersOptions {
-      ForwardedHeaders = ForwardedHeaders.XForwardedProto,
-      ForwardLimit = 1,
-    };
-
-    // Cloudflare's origin connection addresses can vary. Only X-Forwarded-Proto
-    // is trusted, and the origin firewall must still allow port 80/443 only from
-    // Cloudflare; otherwise a client can spoof this header and bypass redirection.
+  internal static ForwardedHeadersOptions CreateForwardedHeadersOptions(IConfiguration configuration) {
+    var options = new ForwardedHeadersOptions { ForwardLimit = 1 };
     options.KnownProxies.Clear();
     options.KnownIPNetworks.Clear();
 
+    foreach (var entry in configuration.GetSection("Forwarding:KnownProxies").GetChildren()) {
+      if (!IPAddress.TryParse(entry.Value, out var address)) {
+        throw new InvalidOperationException($"{entry.Path} must be an IP address.");
+      }
+      options.KnownProxies.Add(address);
+    }
+
+    foreach (var entry in configuration.GetSection("Forwarding:KnownNetworks").GetChildren()) {
+      if (!System.Net.IPNetwork.TryParse(entry.Value, out var network) || network.PrefixLength == 0) {
+        throw new InvalidOperationException($"{entry.Path} must be a CIDR network with a nonzero prefix length.");
+      }
+      options.KnownIPNetworks.Add(network);
+    }
+
+    // ASP.NET Core treats empty trust lists as trust-any; keep forwarding disabled in that case.
+    if (options.KnownProxies.Count > 0 || options.KnownIPNetworks.Count > 0) {
+      options.ForwardedHeaders = ForwardedHeaders.XForwardedProto;
+    }
     return options;
   }
 
@@ -347,13 +363,14 @@ public static partial class Program {
       .ConfigureUnixSocket();
 
     builder.Services.AddSingleton<DockerProxyConfigProvider>();
-    builder.Services.AddSingleton<DockerSocket>(_ => new DockerSocket.DockerUnixDomainSocket("/run/docker.sock"));
+    builder.Services.TryAddSingleton<DockerSocket>(_ => new DockerSocket.DockerUnixDomainSocket("/run/docker.sock"));
     builder.Services.AddSingleton<IDockerProvider, DockerProvider>();
     builder.Services.AddSingleton<IProxyConfigProvider, DockerProxyConfigProvider>(sp => sp.GetRequiredService<DockerProxyConfigProvider>());
     builder.Services.AddSingleton<IXiangyaoProxyConfigProvider, DockerProxyConfigProvider>(sp => sp.GetRequiredService<DockerProxyConfigProvider>());
     builder.Services.AddSingleton<IUpdateConfig, DockerProxyConfigProvider>(sp => sp.GetRequiredService<DockerProxyConfigProvider>());
     builder.Services.AddSingleton<ILabelParser, SwitchCaseLabelParser>();
 
-    builder.Services.AddHostedService<DockerMonitorHostedService>();
+    builder.Services.TryAddSingleton<DockerMonitorHostedService>();
+    builder.Services.AddHostedService(sp => sp.GetRequiredService<DockerMonitorHostedService>());
   }
 }

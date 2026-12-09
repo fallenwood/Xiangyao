@@ -8,8 +8,29 @@ parameters:
   type: string
 
 jobs:
+- job: Test
+  displayName: 'Test .NET 10 and .NET 11'
+  pool:
+    vmImage: 'ubuntu-latest'
+
+  steps:
+  - checkout: self
+  - task: UseDotNet@2
+    displayName: 'Install .NET 10 SDK and runtimes'
+    inputs:
+      packageType: 'sdk'
+      version: '10.0.x'
+  - task: UseDotNet@2
+    displayName: 'Install SDK from global.json'
+    inputs:
+      packageType: 'sdk'
+      useGlobalJson: true
+  - script: dotnet test tests/Xiangyao.UnitTests/Xiangyao.UnitTests.csproj -c Release
+    displayName: 'Run unit and mock integration tests'
+
 - job: Build
   displayName: 'Docker Build'
+  dependsOn: Test
   pool:
     vmImage: 'ubuntu-latest'
 

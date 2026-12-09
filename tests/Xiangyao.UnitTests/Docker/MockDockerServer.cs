@@ -10,33 +10,35 @@ namespace Xiangyao.UnitTests.Docker;
 
 internal sealed class MockDockerServer : IAsyncDisposable {
   private readonly WebApplication application;
-  private readonly Channel<MonitorEvent> events;
-  private readonly TaskCompletionSource eventMonitorConnected;
+  private readonly Channel<ChannelWriter<MonitorEvent>> connections;
+  private readonly ContainerState containerState;
 
-  private MockDockerServer(
-    WebApplication application,
-    Channel<MonitorEvent> events,
-    TaskCompletionSource eventMonitorConnected) {
+  private MockDockerServer(WebApplication application, Channel<ChannelWriter<MonitorEvent>> connections, ContainerState containerState) {
     this.application = application;
-    this.events = events;
-    this.eventMonitorConnected = eventMonitorConnected;
+    this.connections = connections;
+    this.containerState = containerState;
+  }
+
+  public void SetContainers(params ListContainerDockerResponse[] containers) {
+    this.containerState.Payload = containers;
   }
 
   public string BaseUrl => this.application.Urls.Single();
 
   public static async Task<MockDockerServer> StartAsync(
-    IReadOnlyList<ListContainerDockerResponse>? containers = null) {
-    var eventChannel = Channel.CreateUnbounded<MonitorEvent>(new UnboundedChannelOptions {
-      SingleReader = true,
-      SingleWriter = false,
-    });
-    var eventMonitorConnected = new TaskCompletionSource(
-      TaskCreationOptions.RunContinuationsAsynchronously);
+    IReadOnlyList<ListContainerDockerResponse>? containers = null, string? unixSocket = null) {
+    var connections = Channel.CreateUnbounded<ChannelWriter<MonitorEvent>>();
     var builder = WebApplication.CreateBuilder();
-    builder.WebHost.UseKestrel(options => options.Listen(IPAddress.Loopback, 0));
+    builder.WebHost.UseKestrel(options => {
+      if (unixSocket is null) {
+        options.Listen(IPAddress.Loopback, 0);
+      } else {
+        options.ListenUnixSocket(unixSocket);
+      }
+    });
 
     var application = builder.Build();
-    var containerPayload = containers?.ToArray() ?? [];
+    var containerState = new ContainerState { Payload = containers?.ToArray() ?? [] };
 
     application.MapGet("/containers/json", async context => {
       if (!string.Equals(context.Request.Query["all"], bool.TrueString, StringComparison.OrdinalIgnoreCase)) {
@@ -47,7 +49,7 @@ internal sealed class MockDockerServer : IAsyncDisposable {
       context.Response.ContentType = "application/json";
       await JsonSerializer.SerializeAsync(
         context.Response.Body,
-        containerPayload,
+        containerState.Payload,
         DockerJsonContext.Default.ListContainerDockerResponseArray,
         context.RequestAborted);
     });
@@ -58,11 +60,13 @@ internal sealed class MockDockerServer : IAsyncDisposable {
         return;
       }
 
-      eventMonitorConnected.TrySetResult();
+      var events = Channel.CreateUnbounded<MonitorEvent>();
       context.Response.ContentType = "application/json";
       await context.Response.StartAsync(context.RequestAborted);
+      await context.Response.Body.FlushAsync(context.RequestAborted);
+      connections.Writer.TryWrite(events.Writer);
 
-      await foreach (var @event in eventChannel.Reader.ReadAllAsync(context.RequestAborted)) {
+      await foreach (var @event in events.Reader.ReadAllAsync(context.RequestAborted)) {
         await JsonSerializer.SerializeAsync(
           context.Response.Body,
           @event,
@@ -75,20 +79,20 @@ internal sealed class MockDockerServer : IAsyncDisposable {
 
     await application.StartAsync();
 
-    return new MockDockerServer(application, eventChannel, eventMonitorConnected);
+    return new MockDockerServer(application, connections, containerState);
   }
 
-  public Task WaitForEventMonitorAsync(CancellationToken cancellationToken = default) {
-    return this.eventMonitorConnected.Task.WaitAsync(cancellationToken);
-  }
-
-  public ValueTask PublishEventAsync(MonitorEvent @event, CancellationToken cancellationToken = default) {
-    return this.events.Writer.WriteAsync(@event, cancellationToken);
+  public ValueTask<ChannelWriter<MonitorEvent>> WaitForEventMonitorAsync(CancellationToken cancellationToken) {
+    return this.connections.Reader.ReadAsync(cancellationToken);
   }
 
   public async ValueTask DisposeAsync() {
-    this.events.Writer.TryComplete();
+    this.connections.Writer.TryComplete();
     await this.application.StopAsync();
     await this.application.DisposeAsync();
+  }
+
+  private sealed class ContainerState {
+    public volatile ListContainerDockerResponse[] Payload = [];
   }
 }

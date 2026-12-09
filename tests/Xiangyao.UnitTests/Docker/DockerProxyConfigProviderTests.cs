@@ -117,11 +117,11 @@ public class DockerProxyConfigProviderTests {
 
     public TimeSpan Delay { get; set; } = TimeSpan.Zero;
 
-    public async ValueTask<ListContainerResponse[]> ListContainersAsync() {
+    public async ValueTask<ListContainerResponse[]> ListContainersAsync(CancellationToken cancellationToken = default) {
       Interlocked.Increment(ref this.listContainersCallCount);
 
       if (this.Delay > TimeSpan.Zero) {
-        await Task.Delay(this.Delay).ConfigureAwait(false);
+        await Task.Delay(this.Delay, cancellationToken).ConfigureAwait(false);
       }
 
       if (this.ShouldFail) {

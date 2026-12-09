@@ -8,6 +8,8 @@ namespace Xiangyao.UnitTests.Docker;
 public class DockerMonitorHostedServiceTests {
   [Fact]
   public async Task ExecuteAsync_CoalescesAndRateLimitsDockerEvents() {
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+    var clock = new ControlledTimeProvider();
     var handledEvents = Channel.CreateUnbounded<int>();
     var handledCount = 0;
     var notifier = new ChangeNotifier(() => {
@@ -15,33 +17,33 @@ public class DockerMonitorHostedServiceTests {
       return ValueTask.CompletedTask;
     });
     var provider = new TestProxyConfigProvider(notifier);
-    var service = new DockerMonitorHostedService(
+    using var service = new DockerMonitorHostedService(
       new TestDockerProvider(),
       provider,
       NullLogger<DockerMonitorHostedService>.Instance,
       NullLoggerFactory.Instance) {
-        RefreshInterval = TimeSpan.FromMilliseconds(200),
+        RefreshInterval = TimeSpan.FromSeconds(60),
+        Clock = clock,
       };
 
-    await service.StartAsync(CancellationToken.None);
-
+    await service.StartAsync(timeout.Token);
     try {
-      (await handledEvents.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2))).Should().Be(1);
+      (await handledEvents.Reader.ReadAsync(timeout.Token)).Should().Be(1);
+      var refreshTimer = await clock.WaitForTimerAsync(timeout.Token);
+      refreshTimer.Delay.Should().Be(service.RefreshInterval);
 
       for (var index = 0; index < 20; index++) {
         provider.Update();
       }
 
-      await Task.Delay(75);
       handledEvents.Reader.TryRead(out _).Should().BeFalse();
-
-      (await handledEvents.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2))).Should().Be(2);
-
-      await Task.Delay(100);
+      refreshTimer.Fire();
+      (await handledEvents.Reader.ReadAsync(timeout.Token)).Should().Be(2);
+      await clock.WaitForTimerAsync(timeout.Token);
       handledEvents.Reader.TryRead(out _).Should().BeFalse();
       notifier.Reader.TryRead(out _).Should().BeFalse();
     } finally {
-      await service.StopAsync(CancellationToken.None);
+      await service.StopAsync(timeout.Token);
     }
   }
 
@@ -50,7 +52,7 @@ public class DockerMonitorHostedServiceTests {
   }
 
   private sealed class TestDockerClient : IDockerClient {
-    public ValueTask<ListContainerResponse[]> ListContainersAsync() {
+    public ValueTask<ListContainerResponse[]> ListContainersAsync(CancellationToken cancellationToken = default) {
       return ValueTask.FromResult(Array.Empty<ListContainerResponse>());
     }
 
@@ -58,7 +60,8 @@ public class DockerMonitorHostedServiceTests {
       ContainerEventsParameters parameters,
       IProgress<MonitorEvent> progress,
       CancellationToken cancellationToken) {
-      return Task.CompletedTask;
+      parameters.OnConnected?.Invoke();
+      return Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
     }
   }
 
