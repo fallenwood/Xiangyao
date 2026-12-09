@@ -12,6 +12,15 @@
     <PackageReference Include="BenchmarkDotNet" />
   </ItemGroup>
 
+  <ItemGroup Condition="'$(TargetFramework)' == 'net11.0'">
+    <PackageReference Include="ZstdSharp.Port" />
+    <Compile Include="../../src/Xiangyao/Utils/ZstdCompressionProvider.cs" Link="ZstdCompressionProvider.cs" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(TargetFramework)' != 'net11.0'">
+    <Compile Remove="Cases/ZstdCompression.cs" />
+  </ItemGroup>
+
   <ItemGroup>
     <ProjectReference Include="..\..\src\Xiangyao\Xiangyao.csproj" />
     <ProjectReference Include="..\..\src\Xiangyao.DockerClient\Xiangyao.DockerClient.csproj" />

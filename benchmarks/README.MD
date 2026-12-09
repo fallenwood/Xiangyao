@@ -21,6 +21,17 @@ Xiangyao listens on 5000, and Traefik listens on 6000
 
 Note that Traefik accepts the host header without port, while Xiangyao needs.
 
+# Zstandard compression microbenchmark
+
+From the repository root, compare the built-in ASP.NET Core provider and Xiangyao's ZstdSharp fallback on the same .NET 11 runtime:
+
+```sh
+dotnet run --project tests/Xiangyao.Benchmarks -c Release -f net11.0 -- \
+  --filter '*ZstdCompressionBenchmarks*' --inProcess --artifacts .build/zstd-benchmarks
+```
+
+`--inProcess` lets BenchmarkDotNet 0.15.8 use the running .NET 11 host rather than generating a benchmark project for it. Both providers compress the same bodies at level 3 into a preallocated memory stream. The benchmark includes stream creation, async writes, and finalization, but not HTTP or network I/O. The setup verifies round trips and logs compressed sizes.
+
 # Performance Report
 
 ## 20240803
