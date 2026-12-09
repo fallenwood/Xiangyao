@@ -1,15 +1,15 @@
 services:
   xiangyao:
     build:
-      context: "../../"
+      context: ../..
+      dockerfile: Dockerfile.distroless
+    depends_on:
+      - nginx
+    ports:
+      - "127.0.0.1:5000:80"
     volumes:
-    - "/var/run/docker.sock:/var/run/docker.sock"
-    - "./xiangyao:/xiangyao"
-    environment:
-    - "ASPNETCORE_URLS=http://*:5000"
-    command:
-    - "--provider=docker"
-    network_mode: "host"
+      - "${DOCKER_SOCKET:-/var/run/docker.sock}:/run/docker.sock:ro"
+    command: ["--provider", "Docker"]
 
   nginx:
     image: "docker.io/nginx:alpine"
@@ -17,5 +17,5 @@ services:
     - "xiangyao.enable=true"
     - "xiangyao.cluster.port=80"
     - "xiangyao.cluster.schema=http"
-    - "xiangyao.routes.nginx_http.match.host=localhost:5000"
+    - "xiangyao.cluster.host=nginx"
     - "xiangyao.routes.nginx_http.match.path={**catch-all}"

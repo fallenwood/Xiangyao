@@ -6,54 +6,56 @@ internal class DockerMonitorHostedService(
     IDockerProvider dockerProvider,
     IXiangyaoProxyConfigProvider proxyConfigProvider,
     ILogger<DockerMonitorHostedService> logger,
-    ILoggerFactory loggerFactory)
-    : BackgroundService {
-  private static readonly TimeSpan DefaultRefreshInterval = TimeSpan.FromSeconds(60);
+    ILoggerFactory loggerFactory) : BackgroundService {
+  private static readonly TimeSpan MaxReconnectDelay = TimeSpan.FromSeconds(30);
 
-  private IDockerClient dockerClient = default!;
-  private Task backgroundTask = default!;
+  internal TimeSpan RefreshInterval { get; init; } = TimeSpan.FromSeconds(60);
+  internal TimeSpan InitialReconnectDelay { get; init; } = TimeSpan.FromSeconds(1);
+  internal TimeProvider Clock { get; init; } = TimeProvider.System;
 
-  internal TimeSpan RefreshInterval { get; init; } = DefaultRefreshInterval;
-
-  public override async Task StartAsync(CancellationToken cancellationToken) {
-    logger.LogInformation("Starting...");
-
-    this.dockerClient = dockerProvider.DockerClient;
-
-    this.backgroundTask = this.dockerClient.MonitorEventsAsync(
-        new ContainerEventsParameters {
-        },
-        new MessageProgress(proxyConfigProvider, loggerFactory.CreateLogger<MessageProgress>()),
-        cancellationToken: cancellationToken);
-
-    proxyConfigProvider.Update();
-
-    await base.StartAsync(cancellationToken);
+  protected override Task ExecuteAsync(CancellationToken stoppingToken) {
+    return Task.WhenAll(this.MonitorAsync(stoppingToken), this.RefreshAsync(stoppingToken));
   }
 
-  public override async Task StopAsync(CancellationToken cancellationToken) {
-    logger.LogInformation("Stopping...");
-    this.backgroundTask = default!;
-    await base.StopAsync(cancellationToken);
+  private async Task MonitorAsync(CancellationToken stoppingToken) {
+    var delay = this.InitialReconnectDelay;
+    var progress = new MessageProgress(proxyConfigProvider, loggerFactory.CreateLogger<MessageProgress>());
+    var parameters = new ContainerEventsParameters {
+      OnConnected = () => {
+        delay = this.InitialReconnectDelay;
+        // Container state may have changed while the event stream was unavailable.
+        proxyConfigProvider.Update();
+      },
+    };
+
+    while (!stoppingToken.IsCancellationRequested) {
+      try {
+        await dockerProvider.DockerClient.MonitorEventsAsync(parameters, progress, stoppingToken);
+        if (!stoppingToken.IsCancellationRequested) {
+          logger.LogWarning("Docker event stream ended; reconnecting in {Delay}", delay);
+        }
+      } catch (Exception ex) when (!stoppingToken.IsCancellationRequested) {
+        logger.LogWarning(ex, "Docker event stream failed; reconnecting in {Delay}", delay);
+      }
+
+      await Task.Delay(delay, this.Clock, stoppingToken);
+      delay = TimeSpan.FromTicks(Math.Min(delay.Ticks * 2, MaxReconnectDelay.Ticks));
+    }
   }
 
-  protected override async Task ExecuteAsync(CancellationToken stoppingToken) {
+  private async Task RefreshAsync(CancellationToken stoppingToken) {
     while (!stoppingToken.IsCancellationRequested) {
       _ = await proxyConfigProvider.Notifier.Reader.ReadAsync(stoppingToken);
-
-      logger.LogDebug("Refreshing configuration after a Docker event");
+      logger.LogDebug("Refreshing configuration after a Docker notification");
 
       try {
-        await proxyConfigProvider.Notifier.HandleAsync();
-      } catch (Exception ex) {
+        await proxyConfigProvider.Notifier.HandleAsync(stoppingToken);
+      } catch (Exception ex) when (!stoppingToken.IsCancellationRequested) {
         logger.LogError(ex, "Error updating configuration");
-
-        // Queue one retry; events written during the refresh interval are coalesced
-        // by the bounded channel.
         proxyConfigProvider.Update();
       }
 
-      await Task.Delay(this.RefreshInterval, stoppingToken);
+      await Task.Delay(this.RefreshInterval, this.Clock, stoppingToken);
     }
   }
 }

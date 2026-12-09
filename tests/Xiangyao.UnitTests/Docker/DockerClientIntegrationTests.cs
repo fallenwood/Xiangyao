@@ -37,47 +37,41 @@ public class DockerClientIntegrationTests {
   }
 
   [Fact]
-  public async Task DockerEvents_AreCoalescedAndRateLimitedEndToEnd() {
+  public async Task DockerEvents_ReconnectAndRefreshConfigurationWithoutWaitingForAnotherEvent() {
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
     await using var server = await MockDockerServer.StartAsync();
     using var httpClient = new HttpClient();
     var dockerClient = new Xiangyao.Docker.DockerClient(httpClient, server.BaseUrl);
     var handledEvents = Channel.CreateUnbounded<int>();
     var handledCount = 0;
-    var notifier = new ChangeNotifier(() => {
+    var notifier = new ChangeNotifier(async cancellationToken => {
+      await dockerClient.ListContainersAsync(cancellationToken);
       _ = handledEvents.Writer.TryWrite(Interlocked.Increment(ref handledCount));
-      return ValueTask.CompletedTask;
     });
     var provider = new TestProxyConfigProvider(notifier);
-    var service = new DockerMonitorHostedService(
+    using var service = new DockerMonitorHostedService(
       new TestDockerProvider(dockerClient),
       provider,
       NullLogger<DockerMonitorHostedService>.Instance,
       NullLoggerFactory.Instance) {
-        RefreshInterval = TimeSpan.FromMilliseconds(200),
+        RefreshInterval = TimeSpan.Zero,
+        InitialReconnectDelay = TimeSpan.FromMilliseconds(25),
       };
 
-    await service.StartAsync(CancellationToken.None);
-    await server.WaitForEventMonitorAsync().WaitAsync(TimeSpan.FromSeconds(2));
-
+    await service.StartAsync(timeout.Token);
     try {
-      (await handledEvents.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2))).Should().Be(1);
+      var first = await server.WaitForEventMonitorAsync(timeout.Token);
+      (await handledEvents.Reader.ReadAsync(timeout.Token)).Should().Be(1);
+      first.Complete();
 
-      for (var index = 0; index < 20; index++) {
-        await server.PublishEventAsync(new MonitorEvent {
-          Id = $"container-{index}",
-          Action = "start",
-        });
-      }
-
-      await Task.Delay(75);
-      handledEvents.Reader.TryRead(out _).Should().BeFalse();
-
-      (await handledEvents.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(2))).Should().Be(2);
-      await Task.Delay(100);
-      handledEvents.Reader.TryRead(out _).Should().BeFalse();
+      var second = await server.WaitForEventMonitorAsync(timeout.Token);
+      (await handledEvents.Reader.ReadAsync(timeout.Token)).Should().Be(2);
+      await second.WriteAsync(new MonitorEvent { Id = "new-container", Action = "start" }, timeout.Token);
+      (await handledEvents.Reader.ReadAsync(timeout.Token)).Should().Be(3);
     } finally {
-      await service.StopAsync(CancellationToken.None);
+      await service.StopAsync(timeout.Token);
     }
+    service.ExecuteTask!.IsCompleted.Should().BeTrue();
   }
 
   private sealed class TestDockerProvider(IDockerClient dockerClient) : IDockerProvider {

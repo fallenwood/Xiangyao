@@ -5,7 +5,6 @@ using System.Security.Cryptography.X509Certificates;
 using Org.BouncyCastle.Crypto;
 using Org.BouncyCastle.OpenSsl;
 using Org.BouncyCastle.Pkcs;
-using BcX509Certificate = Org.BouncyCastle.X509.X509Certificate;
 using BcX509CertificateParser = Org.BouncyCastle.X509.X509CertificateParser;
 
 
@@ -42,7 +41,17 @@ public class AcmeCertificateManagerV2 {
     Directory.CreateDirectory(_certificateDirectory);
   }
 
+  /// <summary>Returns the leaf certificate. Use ObtainCertificateBundleAsync to retain the full chain.</summary>
   public async Task<X509Certificate2> ObtainCertificateAsync(
+    string[] domainNames,
+    CancellationToken cancellationToken = default) {
+    var bundle = await this.ObtainCertificateBundleAsync(domainNames, cancellationToken);
+#pragma warning disable SYSLIB0057
+    return new X509Certificate2(bundle.Pkcs12, "", X509KeyStorageFlags.Exportable);
+#pragma warning restore SYSLIB0057
+  }
+
+  public async Task<AcmeCertificateBundle> ObtainCertificateBundleAsync(
     string[] domainNames,
     CancellationToken cancellationToken = default) {
     await _client.InitializeAsync(cancellationToken);
@@ -72,10 +81,14 @@ public class AcmeCertificateManagerV2 {
 
     var certificatePem = await _client.DownloadCertificateAsync(finalizedOrder.Certificate, cancellationToken);
 
-    return ConvertToPfx(certificatePem, certKeyPair, domainNames[0]);
+    return CreateCertificateBundle(certificatePem, certKeyPair, domainNames[0]);
   }
 
   private async Task ProcessAuthorizationAsync(string authzUrl, AcmeAuthorization authz, CancellationToken cancellationToken) {
+    if (authz.Status == "valid") {
+      return;
+    }
+
     AcmeChallenge? challenge = null;
     string? challengeType = null;
 
@@ -117,11 +130,12 @@ public class AcmeCertificateManagerV2 {
 
     await SetupChallengeAsync(authz.Identifier.Value, challenge, challengeType!, cancellationToken);
 
-    await _client.CompleteChallengeAsync(challenge.Url, cancellationToken);
-
-    await WaitForAuthorizationAsync(authzUrl, cancellationToken);
-
-    await CleanupChallengeAsync(authz.Identifier.Value, challengeType!, cancellationToken);
+    try {
+      await _client.CompleteChallengeAsync(challenge.Url, cancellationToken);
+      await WaitForAuthorizationAsync(authzUrl, cancellationToken);
+    } finally {
+      await CleanupChallengeAsync(authz.Identifier.Value, challenge.Token, challengeType!, cancellationToken);
+    }
   }
 
   private async Task SetupChallengeAsync(
@@ -164,12 +178,12 @@ public class AcmeCertificateManagerV2 {
 
   private async Task CleanupChallengeAsync(
     string domain,
+    string token,
     string challengeType,
     CancellationToken cancellationToken) {
     switch (challengeType) {
       case "http-01":
-        // HTTP-01 cleanup happens via token, but we don't have it here
-        // In practice, challenges are short-lived and can be cleaned up later
+        _options.Http01Store?.RemoveChallenge(token);
         break;
 
       case "dns-01":
@@ -231,24 +245,21 @@ public class AcmeCertificateManagerV2 {
     return generator.GenerateKeyPair();
   }
 
-  private X509Certificate2 ConvertToPfx(string certificatePem, AsymmetricCipherKeyPair keyPair, string friendlyName) {
+  internal static AcmeCertificateBundle CreateCertificateBundle(string certificatePem, AsymmetricCipherKeyPair keyPair, string friendlyName) {
     var certParser = new BcX509CertificateParser();
     var certificates = certParser.ReadCertificates(System.Text.Encoding.UTF8.GetBytes(certificatePem));
+    if (certificates.Count == 0) {
+      throw new AcmeException("The ACME server returned an empty certificate chain");
+    }
 
+    var chain = certificates.Select(certificate => new X509CertificateEntry(certificate)).ToArray();
     var store = new Pkcs12StoreBuilder().Build();
-    var certEntry = new X509CertificateEntry((BcX509Certificate)certificates[0]!);
-    store.SetCertificateEntry(friendlyName, certEntry);
-
     var keyEntry = new AsymmetricKeyEntry(keyPair.Private);
-    store.SetKeyEntry(friendlyName, keyEntry, [certEntry]);
+    store.SetKeyEntry(friendlyName, keyEntry, chain);
 
     using var pfxStream = new MemoryStream();
     store.Save(pfxStream, Array.Empty<char>(), new Org.BouncyCastle.Security.SecureRandom());
-    pfxStream.Position = 0;
-
-#pragma warning disable SYSLIB0057
-    return new X509Certificate2(pfxStream.ToArray(), "", X509KeyStorageFlags.Exportable);
-#pragma warning restore SYSLIB0057
+    return new AcmeCertificateBundle(pfxStream.ToArray(), certificatePem);
   }
 
   public void SaveCertificate(X509Certificate2 certificate, string filename) {

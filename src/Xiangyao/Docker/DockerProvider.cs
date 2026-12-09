@@ -20,8 +20,13 @@ internal sealed class DockerProvider  : IDockerProvider {
             ConnectCallback = async (context, token) => {
               var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.IP);
               var endpoint = new UnixDomainSocketEndPoint(uds.SocketPath);
-              await socket.ConnectAsync(endpoint);
-              return new NetworkStream(socket, ownsSocket: true);
+              try {
+                await socket.ConnectAsync(endpoint, token);
+                return new NetworkStream(socket, ownsSocket: true);
+              } catch {
+                socket.Dispose();
+                throw;
+              }
             }
           })),
 

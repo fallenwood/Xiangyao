@@ -97,8 +97,8 @@ var manager = new AcmeCertificateManagerV2(
 
 // DNS-01 supports wildcard certificates!
 var domains = new[] { "*.example.com", "example.com" };
-var certificate = await manager.ObtainCertificateAsync(domains);
-manager.SaveCertificate(certificate, "wildcard.example.com");
+var bundle = await manager.ObtainCertificateBundleAsync(domains);
+bundle.Save("./certificates", "wildcard.example.com");
 ```
 
 ### TLS-ALPN-01 Challenge
@@ -121,8 +121,8 @@ var manager = new AcmeCertificateManagerV2(
     options);
 
 var domains = new[] { "example.com" };
-var certificate = await manager.ObtainCertificateAsync(domains);
-manager.SaveCertificate(certificate, "example.com");
+var bundle = await manager.ObtainCertificateBundleAsync(domains);
+bundle.Save("./certificates", "example.com");
 ```
 
 ### ASP.NET Core Integration

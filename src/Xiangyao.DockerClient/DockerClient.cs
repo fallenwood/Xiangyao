@@ -5,7 +5,8 @@ using System.Net.Http;
 using System.Text.Json;
 
 public record ContainerEventsParameters {
-
+  /// <summary>Called once the Docker event response is open and ready to read.</summary>
+  public Action? OnConnected { get; init; }
 }
 
 public interface IAsyncProgress<in T> {
@@ -13,7 +14,7 @@ public interface IAsyncProgress<in T> {
 }
 
 public interface IDockerClient {
-  public ValueTask<ListContainerResponse[]> ListContainersAsync();
+  public ValueTask<ListContainerResponse[]> ListContainersAsync(CancellationToken cancellationToken = default);
   public Task MonitorEventsAsync(
     ContainerEventsParameters parameters,
     IProgress<MonitorEvent> progress,
@@ -21,17 +22,13 @@ public interface IDockerClient {
 }
 
 public class DockerClient(HttpClient httpClient, string baseUrl = "http://localhost") : IDockerClient {
-  public async ValueTask<ListContainerResponse[]> ListContainersAsync() {
+  public async ValueTask<ListContainerResponse[]> ListContainersAsync(CancellationToken cancellationToken = default) {
     using var requestMessage = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/containers/json?all=true");
-    using var response = await httpClient.SendAsync(requestMessage);
-    await using var stream = await response.Content.ReadAsStreamAsync();
+    using var response = await httpClient.SendAsync(requestMessage, cancellationToken);
+    response.EnsureSuccessStatusCode();
+    await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
 
-    if (!response.IsSuccessStatusCode) {
-      var error = await JsonSerializer.DeserializeAsync(stream, DockerJsonContext.Default.ErrorResponse);
-      throw new Exception();
-    }
-
-    var payload = await JsonSerializer.DeserializeAsync(stream, DockerJsonContext.Default.ListContainerDockerResponseArray);
+    var payload = await JsonSerializer.DeserializeAsync(stream, DockerJsonContext.Default.ListContainerDockerResponseArray, cancellationToken);
     if (payload is null || payload.Length == 0) {
       return [];
     }
@@ -76,11 +73,13 @@ public class DockerClient(HttpClient httpClient, string baseUrl = "http://localh
     ContainerEventsParameters parameters,
     IProgress<MonitorEvent> progress,
     CancellationToken cancellationToken) {
-    var requestMessage = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/events?type=container");
-    var response = await httpClient.SendAsync(requestMessage, completionOption: HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+    using var requestMessage = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/events?type=container");
+    using var response = await httpClient.SendAsync(requestMessage, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+    response.EnsureSuccessStatusCode();
 
-    var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
-    var reader = new StreamReader(stream);
+    await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
+    using var reader = new StreamReader(stream, leaveOpen: true);
+    parameters.OnConnected?.Invoke();
 
     string? line;
     while ((line = await reader.ReadLineAsync(cancellationToken)) is not null) {
@@ -88,13 +87,14 @@ public class DockerClient(HttpClient httpClient, string baseUrl = "http://localh
         continue;
       }
 
+      MonitorEvent? dockerEvent;
       try {
-        var @event = JsonSerializer.Deserialize(line, DockerJsonContext.Default.MonitorEvent);
-
-        progress.Report(@event!);
+        dockerEvent = JsonSerializer.Deserialize(line, DockerJsonContext.Default.MonitorEvent);
+      } catch (JsonException) {
+        continue;
       }
-      catch {
-        
+      if (dockerEvent is not null) {
+        progress.Report(dockerEvent);
       }
     }
   }

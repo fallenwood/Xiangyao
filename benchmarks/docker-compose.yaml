@@ -2,12 +2,12 @@ services:
   xiangyao:
     build:
       context: ".."
+      dockerfile: Dockerfile.distroless
     volumes:
     - "/var/run/docker.sock:/var/run/docker.sock"
     environment:
     - "ASPNETCORE_URLS=http://*:5000"
-    command:
-    - "--provider=docker"
+    command: ["--provider", "Docker"]
     network_mode: "host"
     container_name: "xiangyao"
 

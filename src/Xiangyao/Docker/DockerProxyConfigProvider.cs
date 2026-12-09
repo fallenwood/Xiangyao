@@ -15,6 +15,7 @@ internal sealed class DockerProxyConfigProvider : IXiangyaoProxyConfigProvider {
   private readonly ILabelParser labelParser;
   private readonly IAcmeDomainProvider acmeDomainProvider;
   private readonly OpenTelemetryMeterProvider? meterProvider;
+  private readonly CancellationToken applicationStopping;
   private readonly SemaphoreSlim refreshLock = new(1, 1);
 
   private CancellationTokenSource source = new();
@@ -37,6 +38,7 @@ internal sealed class DockerProxyConfigProvider : IXiangyaoProxyConfigProvider {
     this.labelParser = labelParser;
     this.acmeDomainProvider = acmeDomainProvider;
     this.meterProvider = serviceProvider.GetService<OpenTelemetryMeterProvider>();
+    this.applicationStopping = serviceProvider.GetService<IHostApplicationLifetime>()?.ApplicationStopping ?? default;
     this.Notifier = new ChangeNotifier(this.UpdateImplAsync);
 
     this.config = new(
@@ -80,18 +82,20 @@ internal sealed class DockerProxyConfigProvider : IXiangyaoProxyConfigProvider {
 
   private async Task LoadInitialConfigAsync() {
     try {
-      await this.RefreshConfigAsync(forceRefresh: false).ConfigureAwait(false);
+      await this.RefreshConfigAsync(forceRefresh: false, cancellationToken: this.applicationStopping).ConfigureAwait(false);
+    } catch (OperationCanceledException) when (this.applicationStopping.IsCancellationRequested) {
+      // The host shut down before the initial Docker refresh completed.
     } catch (Exception ex) {
       this.logger.LogError(ex, "Failed to load the initial Docker configuration; retrying in the background");
       this.Update();
     }
   }
 
-  private async Task<XiangyaoProxyConfig> BuildXiangyaoProxyConfigAsync(CancellationToken changeToken) {
+  private async Task<XiangyaoProxyConfig> BuildXiangyaoProxyConfigAsync(CancellationToken changeToken, CancellationToken cancellationToken) {
     this.logger.LogDebug(nameof(BuildXiangyaoProxyConfigAsync));
 
     var client = this.dockerProvider.DockerClient;
-    var allContainers = await client.ListContainersAsync();
+    var allContainers = await client.ListContainersAsync(cancellationToken);
 
     if (this.logger.IsEnabled(LogLevel.Debug)) {
       foreach (var container in allContainers) {
@@ -286,13 +290,16 @@ internal sealed class DockerProxyConfigProvider : IXiangyaoProxyConfigProvider {
       }
 
       foreach (var host in route.Match.Hosts) {
-        addressSet.Add(host);
+        // HTTP-01 cannot validate wildcard host patterns, ports or non-DNS hosts.
+        if (Uri.CheckHostName(host) == UriHostNameType.Dns && host.Contains('.') && !host.Contains('*')) {
+          addressSet.Add(host);
+        }
       }
     }
 
-    if (addressSet.Count > 0) {
-      var addresses = addressSet.ToArray();
-      this.acmeDomainProvider.SetDomainNames(addresses);
+    var addresses = addressSet.ToArray();
+    this.acmeDomainProvider.SetDomainNames(addresses);
+    if (addresses.Length > 0) {
 
       if (this.logger.IsEnabled(LogLevel.Debug)) {
         this.logger.LogDebug("New Addresses {hosts}", string.Join(",", addresses));
@@ -306,8 +313,8 @@ internal sealed class DockerProxyConfigProvider : IXiangyaoProxyConfigProvider {
     }
   }
 
-  private async ValueTask RefreshConfigAsync(bool forceRefresh = true) {
-    await this.refreshLock.WaitAsync();
+  private async ValueTask RefreshConfigAsync(bool forceRefresh = true, CancellationToken cancellationToken = default) {
+    await this.refreshLock.WaitAsync(cancellationToken);
 
     try {
       if (!forceRefresh && this.hasLoadedConfig) {
@@ -318,7 +325,7 @@ internal sealed class DockerProxyConfigProvider : IXiangyaoProxyConfigProvider {
       XiangyaoProxyConfig nextConfig;
 
       try {
-        nextConfig = await this.BuildXiangyaoProxyConfigAsync(nextSource.Token);
+        nextConfig = await this.BuildXiangyaoProxyConfigAsync(nextSource.Token, cancellationToken);
       } catch {
         nextSource.Dispose();
         throw;
@@ -336,8 +343,8 @@ internal sealed class DockerProxyConfigProvider : IXiangyaoProxyConfigProvider {
     }
   }
 
-  private async ValueTask UpdateImplAsync() {
-    await this.RefreshConfigAsync();
+  private async ValueTask UpdateImplAsync(CancellationToken cancellationToken) {
+    await this.RefreshConfigAsync(cancellationToken: cancellationToken);
   }
 
   private readonly record struct ContainerLabels(
